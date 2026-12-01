@@ -48,7 +48,7 @@ public class ControlService extends Service {
 
     public static final int PORT = 8765;
     /** Bump this on every released build; exposed via /api/status for verification. */
-    public static final String APP_VERSION = "7.15";
+    public static final String APP_VERSION = "7.16";
     public static volatile ControlService INSTANCE;
 
     private static final String PREFS = "tvctl";
@@ -104,34 +104,15 @@ public class ControlService extends Service {
     private final Object PLAYBACK_LOCK = new Object();
     private volatile boolean playbackPausedByUs = false;
 
-    // Audio focus is an ABSOLUTE pause: while we hold AUDIOFOCUS_GAIN the
-    // vendor player is suspended, so there is no "toggle drift" where our
-    // software flag says paused but the TV is actually still playing.
-    // The media key toggle stays only as a compatibility fallback.
-    private AudioManager audioMgr;
-    private volatile boolean audioFocusHeld = false;
-    private volatile long lastFocusRejectAt = 0;
-    private final AudioManager.OnAudioFocusChangeListener focusListener =
-            new AudioManager.OnAudioFocusChangeListener() {
-                @Override public void onAudioFocusChange(int change) {
-                    if (change == AudioManager.AUDIOFOCUS_LOSS
-                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                        audioFocusHeld = false;
-                        // If a lock is still active, another app (the launcher)
-                        // grabbed focus back. Reclaim it shortly.
-                        if (anyLock()) {
-                            handler.postDelayed(new Runnable() {
-                                @Override public void run() {
-                                    if (anyLock()) {
-                                        claimAudioFocus();
-                                    }
-                                }
-                            }, 600);
-                        }
-                    }
-                }
-            };
+    // Media-key semantics on THIS firmware (verified on the box by polling
+    // dumpsys audio while sending keys):
+    //   keyevent 127 -> ABSOLUTE pause  (re-sending keeps it paused)
+    //   keyevent 85  -> ABSOLUTE play   (re-sending keeps it playing)
+    // Audio focus was tried first and does NOT work here: the vendor player
+    // registers no MediaSession, so a focus grab never pauses it. Because 127
+    // is idempotent we can safely re-assert it while a lock is active, which
+    // removes the old "flag says paused but the TV is actually playing" drift.
+    private volatile long lastPauseKeyAt = 0;
 
     // All mutable state is guarded by LOCK and mirrored into prefs.
     // limitMinutes = quiz interval (soft lock, answer correctly to continue).
@@ -227,7 +208,6 @@ public class ControlService extends Service {
         INSTANCE = this;
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         handler = new Handler(Looper.getMainLooper());
-        audioMgr = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         loadPrefs();
         bank = QuizBank.load(this);
         overlay = new QuizOverlay(this);
@@ -906,22 +886,19 @@ public class ControlService extends Service {
 
     // ------------------------------------------------------------ playback
     /**
-     * On this firmware EVERY media key (85 / 126 / 127) is a play-pause
-     * toggle and the launcher keeps a permanent MUSIC AudioTrack alive, so
-     * reading "is playing" is unreliable. We therefore send exactly one
-     * toggle when any lock begins and its counterpart when every lock ends,
-     * tracked by playbackPausedByUs - never twice, never out of sync.
+     * Absolute media keys (see the note at the field declaration): 127 pauses,
+     * 85 plays, and both are idempotent on this firmware module.
      */
-    private static void sendPlaybackToggle(boolean pausing) {
-        AdbLocal.shell("input keyevent " + (pausing ? "127" : "85"));
-        android.util.Log.i("TVCTL", pausing
-                ? "playback pause toggle sent" : "playback resume toggle sent");
+    private static void sendPlaybackKey(boolean pause) {
+        AdbLocal.shell("input keyevent " + (pause ? "127" : "85"));
+        android.util.Log.i("TVCTL", pause
+                ? "playback PAUSE sent (127)" : "playback PLAY sent (85)");
     }
 
     /**
      * AdbLocal.shell("input keyevent") takes about a second. Spawning one
-     * thread per toggle lets a fast lock/unlock pair finish out of order and
-     * leave the player paused. A single-threaded executor preserves order.
+     * thread per key lets a fast pause/play pair finish out of order and leave
+     * the player in the wrong state. A single-threaded executor preserves order.
      */
     private static final java.util.concurrent.ExecutorService PLAYBACK_EXEC =
             java.util.concurrent.Executors.newSingleThreadExecutor(
@@ -933,93 +910,44 @@ public class ControlService extends Service {
                         }
                     });
 
-    /** True if the current pause came from holding audio focus, not a toggle. */
-    private volatile boolean pauseViaFocus = false;
-
     /**
-     * ABSOLUTE pause via AUDIOFOCUS_GAIN. Unlike a media-key toggle, this
-     * suspends the vendor player as long as we hold it, so the launcher cannot
-     * silently resume and drown out the quiz voice.
+     * Keep the video paused while any lock is active.
+     *   - pause : re-sent on each state change AND at most once per 5 s while
+     *     locked. 127 is an absolute pause, so re-sending can never flip the
+     *     player back to play; this safely corrects a manual resume mid-quiz
+     *     and the penalty -> new-question handover that used to leak audio.
+     *   - resume: sent only on a real state change, so after unlocking we never
+     *     fight a parent who paused the TV by hand.
      */
-    private boolean claimAudioFocus() {
-        if (audioMgr == null) {
-            return false;
-        }
-        if (audioFocusHeld) {
-            return true;
-        }
-        try {
-            int r = audioMgr.requestAudioFocus(focusListener,
-                    AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
-            audioFocusHeld = (r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
-            if (!audioFocusHeld) {
-                lastFocusRejectAt = System.currentTimeMillis();
-            }
-            android.util.Log.i("TVCTL", "audio focus claim "
-                    + (audioFocusHeld ? "granted" : "rejected"));
-            return audioFocusHeld;
-        } catch (Exception e) {
-            android.util.Log.e("TVCTL", "audio focus claim failed", e);
-            return false;
-        }
-    }
-
-    private void releaseAudioFocus() {
-        if (audioMgr == null || !audioFocusHeld) {
-            return;
-        }
-        try {
-            audioMgr.abandonAudioFocus(focusListener);
-            android.util.Log.i("TVCTL", "audio focus abandoned");
-        } catch (Exception e) {
-            android.util.Log.e("TVCTL", "audio focus abandon failed", e);
-        }
-        audioFocusHeld = false;
-    }
-
     private void syncPlayback(final boolean wantPaused, boolean waitForSend) {
-        final boolean doToggle;
+        final boolean send;
+        final boolean pausing = wantPaused;
         synchronized (PLAYBACK_LOCK) {
+            long now = System.currentTimeMillis();
             if (wantPaused) {
-                // Re-assert the absolute pause on EVERY lock transition, even
-                // when playbackPausedByUs is already true. The penalty->new
-                // question handover previously skipped this, leaving the TV
-                // playing while the flag still claimed "paused".
-                boolean focusOk = claimAudioFocus();
-                if (playbackPausedByUs) {
-                    // Already paused: never re-send a pause TOGGLE (it would
-                    // flip back to play). The focus claim above re-sealed it.
-                    return;
-                }
+                boolean changed = !playbackPausedByUs;
+                boolean stale = now - lastPauseKeyAt >= 5000L;
+                send = changed || stale;
                 playbackPausedByUs = true;
-                if (focusOk) {
-                    pauseViaFocus = true;
-                    doToggle = false;   // focus is absolute; no key needed
-                } else {
-                    pauseViaFocus = false;
-                    doToggle = true;    // ROM ignored focus -> key fallback
+                if (send) {
+                    lastPauseKeyAt = now;
                 }
             } else {
-                boolean wasFocus = pauseViaFocus;
-                releaseAudioFocus();
-                if (!playbackPausedByUs) {
-                    return;
-                }
+                send = playbackPausedByUs;
                 playbackPausedByUs = false;
-                pauseViaFocus = false;
-                doToggle = !wasFocus;   // focus abandon auto-resumes the player
+                lastPauseKeyAt = 0;
             }
         }
-        if (doToggle) {
-            final boolean pausing = wantPaused;
-            java.util.concurrent.Future<?> f = PLAYBACK_EXEC.submit(new Runnable() {
-                @Override public void run() { sendPlaybackToggle(pausing); }
-            });
-            if (waitForSend) {
-                try {
-                    f.get(2500, java.util.concurrent.TimeUnit.MILLISECONDS);
-                } catch (Exception ignored) { }
-            }
+        if (!send) {
+            return;
+        }
+        java.util.concurrent.Future<?> f = PLAYBACK_EXEC.submit(new Runnable() {
+            @Override public void run() { sendPlaybackKey(pausing); }
+        });
+        if (waitForSend) {
+            try {
+                f.get(2500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) { }
         }
     }
 
@@ -2516,8 +2444,7 @@ public class ControlService extends Service {
             o.put("next_penalty_minutes",
                     (int) (penaltyMillis(penaltyCount + 1) / 60000L));
             o.put("muted_for_lock", savedMusicVolume >= 0);
-            o.put("audio_focus_held", audioFocusHeld);
-            o.put("pause_via_focus", pauseViaFocus);
+            o.put("playback_paused", playbackPausedByUs);
             o.put("failed_questions", consecutiveFailedQuestions);
             o.put("lock_reason", manualLocked ? "manual"
                     : (penaltyLock ? "penalty"
