@@ -45,7 +45,21 @@ li b{font-weight:600}
 </nav>
 
 <div class="card">
-  <div class="ver"><b>v7.13</b><span class="date">2026-11-22</span><span class="pill now">当前版本</span></div>
+  <div class="ver"><b>v7.15</b><span class="date">2026-12-01</span><span class="pill now">当前版本</span></div>
+  <ul>
+    <li>修复惩罚结束重新出题时视频声音盖住读题语音的问题：原先用「播放/暂停」切换键暂停，靠一个标志位判断状态，标志位一旦与实际播放不同步，电视会继续播放出声。现改为申请音频焦点强制暂停播放器，并在每次出题（含惩罚后重新出题）时重新确认暂停；声音仍保留静音兜底，确保读题清晰。</li>
+  </ul>
+</div>
+
+<div class="card">
+  <div class="ver"><b>v7.14</b><span class="date">2026-11-29</span></div>
+  <ul>
+    <li>修复每天重启后遥控器会响的问题：固件会在开机时读取「找遥控器」遗留的响铃标志并误触发；现在服务启动即复位为静音，找遥控器响铃结束后也会自动复位，重启不再响。</li>
+  </ul>
+</div>
+
+<div class="card">
+  <div class="ver"><b>v7.13</b><span class="date">2026-11-22</span></div>
   <ul>
     <li>英文题彻底去掉拼音，避免拼音和英文都是拉丁字母混淆孩子：题干改用中文（如「斑马」的英文是？），选项用中文汉字（如 风筝/兔子）。</li>
     <li>语音新增题干朗读：先读题目要求（如「单词 kite 是什么意思呢」「斑马的英文单词是哪一个呢」），再逐读选项。</li>

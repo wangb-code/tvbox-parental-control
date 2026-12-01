@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tvbox.parental"
-    android:versionCode="713"
-    android:versionName="7.13">
+    android:versionCode="715"
+    android:versionName="7.15">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="29" />
 

@@ -27,8 +27,6 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
-import java.net.Inet4Address;
-import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -50,7 +48,7 @@ public class ControlService extends Service {
 
     public static final int PORT = 8765;
     /** Bump this on every released build; exposed via /api/status for verification. */
-    public static final String APP_VERSION = "7.13";
+    public static final String APP_VERSION = "7.15";
     public static volatile ControlService INSTANCE;
 
     private static final String PREFS = "tvctl";
@@ -105,6 +103,35 @@ public class ControlService extends Service {
 
     private final Object PLAYBACK_LOCK = new Object();
     private volatile boolean playbackPausedByUs = false;
+
+    // Audio focus is an ABSOLUTE pause: while we hold AUDIOFOCUS_GAIN the
+    // vendor player is suspended, so there is no "toggle drift" where our
+    // software flag says paused but the TV is actually still playing.
+    // The media key toggle stays only as a compatibility fallback.
+    private AudioManager audioMgr;
+    private volatile boolean audioFocusHeld = false;
+    private volatile long lastFocusRejectAt = 0;
+    private final AudioManager.OnAudioFocusChangeListener focusListener =
+            new AudioManager.OnAudioFocusChangeListener() {
+                @Override public void onAudioFocusChange(int change) {
+                    if (change == AudioManager.AUDIOFOCUS_LOSS
+                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                        audioFocusHeld = false;
+                        // If a lock is still active, another app (the launcher)
+                        // grabbed focus back. Reclaim it shortly.
+                        if (anyLock()) {
+                            handler.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    if (anyLock()) {
+                                        claimAudioFocus();
+                                    }
+                                }
+                            }, 600);
+                        }
+                    }
+                }
+            };
 
     // All mutable state is guarded by LOCK and mirrored into prefs.
     // limitMinutes = quiz interval (soft lock, answer correctly to continue).
@@ -186,6 +213,12 @@ public class ControlService extends Service {
     private QuizBank.Q current = null;
     private volatile boolean quizActive = false;
     private volatile long lastLaunchAt = 0;
+    // Find-Remote leaves persist.sys.findme.keyflag=false (beep-enabled).
+    // The vendor BuzzingService also starts on BOOT_COMPLETED and beeps when
+    // that flag is false. Track the last beep so the ticker can restore the
+    // silent flag afterwards, even if a delayed handler was lost on a kill.
+    private volatile long findRemoteAtMillis = 0;
+    private volatile boolean findRemoteFlagPending = false;
 
     // ------------------------------------------------------------ lifecycle
     @Override
@@ -194,6 +227,7 @@ public class ControlService extends Service {
         INSTANCE = this;
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         handler = new Handler(Looper.getMainLooper());
+        audioMgr = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         loadPrefs();
         bank = QuizBank.load(this);
         overlay = new QuizOverlay(this);
@@ -210,6 +244,16 @@ public class ControlService extends Service {
             }
         });
         weather.maybeRefresh(false);
+        // Skyworth BuzzingService runs on BOOT_COMPLETED and reads the
+        // persisted persist.sys.findme.keyflag. A leftover "false" (left by a
+        // Find-Remote tap) makes the remote beep on every reboot. Reset the
+        // silent state shortly after start (adbd may need a moment at boot).
+        // The Find Remote button flips it to false only for its own 10s beep.
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                shellAsync("setprop persist.sys.findme.keyflag true");
+            }
+        }, 8000);
         copyAudioAssets();
         foregroundNotification();
         scheduleKeepAlive(this);
@@ -277,24 +321,12 @@ public class ControlService extends Service {
     }
 
     private String localIp() {
-        // Shown only as a hint in the notification. Discover this device's
-        // LAN address at runtime so the project works on any network.
+        // The phone uses the box IP; this string is only a hint in the notification.
         try {
-            java.util.Enumeration<NetworkInterface> nics =
-                    NetworkInterface.getNetworkInterfaces();
-            while (nics != null && nics.hasMoreElements()) {
-                NetworkInterface ni = nics.nextElement();
-                if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
-                java.util.Enumeration<InetAddress> addrs = ni.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    InetAddress a = addrs.nextElement();
-                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
-                        return a.getHostAddress();
-                    }
-                }
-            }
-        } catch (Exception ignored) { }
-        return "电视盒IP";
+            return InetAddress.getByName("192.168.31.118").getHostAddress();
+        } catch (Exception e) {
+            return "电视盒IP";
+        }
     }
 
     /** ISO weekday of today: 1=Monday ... 7=Sunday. */
@@ -548,6 +580,14 @@ public class ControlService extends Service {
             try {
                 tick();
             } catch (Exception ignored) { }
+            // Restore the remote's silent flag ~15s after a Find-Remote beep.
+            // Uses a plain field, not a delayed handler, so it survives the
+            // service being killed and restarted by the vendor ROM.
+            if (findRemoteFlagPending
+                    && System.currentTimeMillis() - findRemoteAtMillis >= 15000) {
+                findRemoteFlagPending = false;
+                shellAsync("setprop persist.sys.findme.keyflag true");
+            }
             handler.postDelayed(this, 3000);
         }
     };
@@ -790,7 +830,15 @@ public class ControlService extends Service {
 
         if (doReboot) {
             new Thread(new Runnable() {
-                @Override public void run() { AdbLocal.reboot(); }
+                @Override public void run() {
+                    // Silent the remote before rebooting: on BOOT_COMPLETED the
+                    // vendor BuzzingService reads this persisted flag and beeps
+                    // if it is left at false by a Find-Remote tap.
+                    try {
+                        AdbLocal.shell("setprop persist.sys.findme.keyflag true");
+                    } catch (Exception ignored) { }
+                    AdbLocal.reboot();
+                }
             }).start();
             return;
         }
@@ -885,20 +933,93 @@ public class ControlService extends Service {
                         }
                     });
 
-    private void syncPlayback(final boolean wantPaused, boolean waitForSend) {
-        synchronized (PLAYBACK_LOCK) {
-            if (wantPaused == playbackPausedByUs) {
-                return;
-            }
-            playbackPausedByUs = wantPaused;   // claim before sending
+    /** True if the current pause came from holding audio focus, not a toggle. */
+    private volatile boolean pauseViaFocus = false;
+
+    /**
+     * ABSOLUTE pause via AUDIOFOCUS_GAIN. Unlike a media-key toggle, this
+     * suspends the vendor player as long as we hold it, so the launcher cannot
+     * silently resume and drown out the quiz voice.
+     */
+    private boolean claimAudioFocus() {
+        if (audioMgr == null) {
+            return false;
         }
-        java.util.concurrent.Future<?> f = PLAYBACK_EXEC.submit(new Runnable() {
-            @Override public void run() { sendPlaybackToggle(wantPaused); }
-        });
-        if (waitForSend) {
-            try {
-                f.get(2500, java.util.concurrent.TimeUnit.MILLISECONDS);
-            } catch (Exception ignored) { }
+        if (audioFocusHeld) {
+            return true;
+        }
+        try {
+            int r = audioMgr.requestAudioFocus(focusListener,
+                    AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            audioFocusHeld = (r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+            if (!audioFocusHeld) {
+                lastFocusRejectAt = System.currentTimeMillis();
+            }
+            android.util.Log.i("TVCTL", "audio focus claim "
+                    + (audioFocusHeld ? "granted" : "rejected"));
+            return audioFocusHeld;
+        } catch (Exception e) {
+            android.util.Log.e("TVCTL", "audio focus claim failed", e);
+            return false;
+        }
+    }
+
+    private void releaseAudioFocus() {
+        if (audioMgr == null || !audioFocusHeld) {
+            return;
+        }
+        try {
+            audioMgr.abandonAudioFocus(focusListener);
+            android.util.Log.i("TVCTL", "audio focus abandoned");
+        } catch (Exception e) {
+            android.util.Log.e("TVCTL", "audio focus abandon failed", e);
+        }
+        audioFocusHeld = false;
+    }
+
+    private void syncPlayback(final boolean wantPaused, boolean waitForSend) {
+        final boolean doToggle;
+        synchronized (PLAYBACK_LOCK) {
+            if (wantPaused) {
+                // Re-assert the absolute pause on EVERY lock transition, even
+                // when playbackPausedByUs is already true. The penalty->new
+                // question handover previously skipped this, leaving the TV
+                // playing while the flag still claimed "paused".
+                boolean focusOk = claimAudioFocus();
+                if (playbackPausedByUs) {
+                    // Already paused: never re-send a pause TOGGLE (it would
+                    // flip back to play). The focus claim above re-sealed it.
+                    return;
+                }
+                playbackPausedByUs = true;
+                if (focusOk) {
+                    pauseViaFocus = true;
+                    doToggle = false;   // focus is absolute; no key needed
+                } else {
+                    pauseViaFocus = false;
+                    doToggle = true;    // ROM ignored focus -> key fallback
+                }
+            } else {
+                boolean wasFocus = pauseViaFocus;
+                releaseAudioFocus();
+                if (!playbackPausedByUs) {
+                    return;
+                }
+                playbackPausedByUs = false;
+                pauseViaFocus = false;
+                doToggle = !wasFocus;   // focus abandon auto-resumes the player
+            }
+        }
+        if (doToggle) {
+            final boolean pausing = wantPaused;
+            java.util.concurrent.Future<?> f = PLAYBACK_EXEC.submit(new Runnable() {
+                @Override public void run() { sendPlaybackToggle(pausing); }
+            });
+            if (waitForSend) {
+                try {
+                    f.get(2500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) { }
+            }
         }
     }
 
@@ -2130,6 +2251,10 @@ public class ControlService extends Service {
                 if (!started) {
                     shellAsync("am startservice -a com.skyworthdigital.action.FIND_ME -p com.skyworthdigital.bluetooth.settings");
                 }
+                // The ticker restores the silent flag ~15s after the beep so a
+                // later reboot (BOOT_COMPLETED -> BuzzingService) never beeps.
+                findRemoteAtMillis = System.currentTimeMillis();
+                findRemoteFlagPending = true;
                 synchronized (LOCK) {
                     note = "已让遥控器响铃 10 秒";
                 }
@@ -2391,6 +2516,8 @@ public class ControlService extends Service {
             o.put("next_penalty_minutes",
                     (int) (penaltyMillis(penaltyCount + 1) / 60000L));
             o.put("muted_for_lock", savedMusicVolume >= 0);
+            o.put("audio_focus_held", audioFocusHeld);
+            o.put("pause_via_focus", pauseViaFocus);
             o.put("failed_questions", consecutiveFailedQuestions);
             o.put("lock_reason", manualLocked ? "manual"
                     : (penaltyLock ? "penalty"
