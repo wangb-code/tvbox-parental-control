@@ -48,7 +48,7 @@ public class ControlService extends Service {
 
     public static final int PORT = 8765;
     /** Bump this on every released build; exposed via /api/status for verification. */
-    public static final String APP_VERSION = "7.16";
+    public static final String APP_VERSION = "7.17";
     public static volatile ControlService INSTANCE;
 
     private static final String PREFS = "tvctl";
@@ -123,8 +123,6 @@ public class ControlService extends Service {
     private int dailyLimitMinutes = 120;
     private int restMinutes = 60;
     private String subjectsCsv = "math,english,pinyin,visual";
-    // "wrong_first" (default, weighted by net mistakes) or "random".
-    private String pickMode = "wrong_first";
     private String rebootTime = "01:00";
     private boolean rebootEnabled = true;
     /** ISO weekdays, 1=Mon ... 7=Sun; default Sunday only. */
@@ -161,7 +159,12 @@ public class ControlService extends Service {
     // to 80% while a question is on screen, restore when the overlay closes.
     private int quizSavedVolume = -1;
     private int quizTargetVolume = -1;
-    private boolean currentReview = false;
+    // Question ids already drawn since the last daily reset. A question is
+    // never handed out twice on the same quiz day, so the child keeps seeing
+    // new items. Persisted with its day key so a service kill / reboot cannot
+    // bring today's questions back.
+    private final Set<String> askedToday = new LinkedHashSet<>();
+    private String askedDayKey = "";
     // Wrong-answer notebook: {"items":{<questionId>:{...}}, "ok":n, "bad":n}.
     // Kept as one JSON blob in prefs so it survives reboots and app updates.
     private JSONObject wrongBook = new JSONObject();
@@ -343,8 +346,6 @@ public class ControlService extends Service {
             dailyLimitMinutes = prefs.getInt("daily_limit_minutes", 120);
             restMinutes = prefs.getInt("rest_minutes", 60);
             subjectsCsv = prefs.getString("subjects", "math,english,pinyin,visual");
-            String pm = prefs.getString("pick_mode", "wrong_first");
-            pickMode = "random".equals(pm) ? "random" : "wrong_first";
             rebootTime = prefs.getString("reboot_time", "01:00");
             rebootEnabled = prefs.getBoolean("reboot_enabled", true);
             rebootDays = prefs.getString("reboot_days", "7");
@@ -404,6 +405,20 @@ public class ControlService extends Service {
             dailyLocked = prefs.getBoolean("daily_locked", false);
             dailyUnlockAt = prefs.getLong("daily_unlock_at", 0L);
             dailyResetTime = prefs.getString("daily_reset_time", "06:00");
+            askedDayKey = prefs.getString("asked_day_key", "");
+            askedToday.clear();
+            String aq = prefs.getString("asked_today_ids", "");
+            if (!aq.isEmpty()) {
+                try {
+                    JSONArray aa = new JSONArray(aq);
+                    for (int i = 0; i < aa.length(); i++) {
+                        String v = aa.optString(i, "");
+                        if (!v.isEmpty()) {
+                            askedToday.add(v);
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
             lastSeenMillis = prefs.getLong("last_seen_millis", 0);
             wrong = prefs.getInt("wrong", 0);
             quizCorrect = prefs.getInt("quiz_correct", 0);
@@ -451,6 +466,7 @@ public class ControlService extends Service {
                 }
             }
             lastSeenMillis = now;
+            rollAskedDay(now);
             save();
         }
     }
@@ -462,7 +478,6 @@ public class ControlService extends Service {
         e.putInt("daily_limit_minutes", dailyLimitMinutes);
         e.putInt("rest_minutes", restMinutes);
         e.putString("subjects", subjectsCsv);
-        e.putString("pick_mode", pickMode);
         e.putString("reboot_time", rebootTime);
         e.putBoolean("reboot_enabled", rebootEnabled);
         e.putString("reboot_days", rebootDays);
@@ -475,10 +490,14 @@ public class ControlService extends Service {
         e.putInt("away_saved_volume", awaySavedVolume);
         e.putString("wrong_book", wrongBook.toString());
         String disabledSnapshot;
+        String askedSnapshot;
         synchronized (LOCK) {
             disabledSnapshot = new JSONArray(disabledIds).toString();
+            askedSnapshot = new JSONArray(askedToday).toString();
         }
         e.putString("disabled_questions", disabledSnapshot);
+        e.putString("asked_today_ids", askedSnapshot);
+        e.putString("asked_day_key", askedDayKey);
         e.putInt("quiz_seconds", quizSeconds);
         e.putInt("session_seconds", sessionSeconds);
         e.putInt("today_seconds", todaySeconds);
@@ -593,6 +612,48 @@ public class ControlService extends Service {
     }
 
     /**
+     * Quiz-day key (yyyy-MM-dd) that rolls over at the configured daily reset
+     * time, not at midnight. Anything drawn before that time belongs to the
+     * previous day.
+     */
+    private String quizDayKey(long now) {
+        try {
+            String[] p = dailyResetTime.split(":");
+            int h = Integer.parseInt(p[0]), m = Integer.parseInt(p[1]);
+            java.util.Calendar c = java.util.Calendar.getInstance(Locale.CHINA);
+            c.setTimeInMillis(now);
+            java.util.Calendar start = (java.util.Calendar) c.clone();
+            start.set(java.util.Calendar.HOUR_OF_DAY, h);
+            start.set(java.util.Calendar.MINUTE, m);
+            start.set(java.util.Calendar.SECOND, 0);
+            start.set(java.util.Calendar.MILLISECOND, 0);
+            if (c.getTimeInMillis() < start.getTimeInMillis()) {
+                c.add(java.util.Calendar.DAY_OF_YEAR, -1);
+            }
+            return new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(c.getTime());
+        } catch (Exception e) {
+            return new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(new Date(now));
+        }
+    }
+
+    /**
+     * Forget the drawn list once the daily reset time has passed. A clock
+     * rollback keeps the list, so moving the clock back cannot bring today's
+     * questions back.
+     */
+    private void rollAskedDay(long now) {
+        String key = quizDayKey(now);
+        if (askedDayKey.isEmpty()) {
+            askedDayKey = key;
+            return;
+        }
+        if (key.compareTo(askedDayKey) > 0) {
+            askedToday.clear();
+            askedDayKey = key;
+        }
+    }
+
+    /**
      * Absolute time when the current hard lock ends. 0 = no automatic end
      * (manual lock, or daily cap waiting for the parent).
      */
@@ -644,6 +705,10 @@ public class ControlService extends Service {
                 note = "检测到系统时间回拨，累计时间保持不变";
             }
             lastSeenMillis = now;
+
+            // Questions drawn today stop being excluded once the configured
+            // daily reset time has passed.
+            rollAskedDay(now);
 
             if (!today.equals(todayDate)) {
                 if (today.compareTo(todayDate) > 0 && !wentBack) {
@@ -1165,6 +1230,19 @@ public class ControlService extends Service {
         });
     }
 
+    /**
+     * Draw the next question and remember it for the rest of the quiz day, so
+     * the same question never comes back before the daily reset time.
+     */
+    private QuizBank.Q drawQuestion() {
+        rollAskedDay(System.currentTimeMillis());
+        QuizBank.Q base = bank.pick(subjects(), disabledIds, askedToday);
+        if (base != null) {
+            askedToday.add(base.id);
+        }
+        return bank.variantOf(base);
+    }
+
     private void lockNow(boolean force) {
         synchronized (LOCK) {
             if (locked) {
@@ -1174,14 +1252,12 @@ public class ControlService extends Service {
                 return;
             }
             quizCorrect = 0;
-            java.util.Map<String, Integer> weights = pickWeights();
-            current = bank.variantOf(bank.pick(subjects(), weights, disabledIds));
+            current = drawQuestion();
             if (current == null) {
                 note = "题库不可用，暂不出题";
                 save();
                 return;
             }
-            currentReview = weights != null && isHardQuestion(current.id);
             locked = true;
             wrong = 0;
             lastQuizActivityAt = System.currentTimeMillis();
@@ -1220,7 +1296,6 @@ public class ControlService extends Service {
                 if (quizCorrect >= QUIZ_REQUIRED) {
                     locked = false;
                     current = null;
-                    currentReview = false;
                     quizCorrect = 0;
                     consecutiveFailedQuestions = 0;  // 本轮累计答错清零
                     quizSeconds = 0;   // only re-arms the NEXT quiz; the 30-min
@@ -1228,10 +1303,7 @@ public class ControlService extends Service {
                     note = "答对 2 题，继续观看";
                     result = "correct";
                 } else {
-                    java.util.Map<String, Integer> wNext = pickWeights();
-                    current = bank.variantOf(bank.pick(subjects(), wNext, disabledIds));
-                    currentReview = current != null && wNext != null
-                            && isHardQuestion(current.id);
+                    current = drawQuestion();
                     note = "已答对 1 题，再来一题";
                     result = "next";
                 }
@@ -1256,10 +1328,7 @@ public class ControlService extends Service {
                 } else if (wrong >= WRONG_PER_QUESTION) {
                     // 同一题错 2 次换一道题（累计不清零，继续累计到 3 次惩罚）
                     wrong = 0;
-                    java.util.Map<String, Integer> wNew = pickWeights();
-                    current = bank.variantOf(bank.pick(subjects(), wNew, disabledIds));
-                    currentReview = current != null && wNew != null
-                            && isHardQuestion(current.id);
+                    current = drawQuestion();
                     note = "选错 2 次，换一道题（本轮已错 "
                             + consecutiveFailedQuestions + "/3 次）";
                     result = "newq";
@@ -1532,42 +1601,6 @@ public class ControlService extends Service {
         netIp = ip;
     }
 
-    /** null = pure random; otherwise an absolute weight per question. */
-    private java.util.Map<String, Integer> pickWeights() {
-        return "random".equals(pickMode) ? null : quizWeights();
-    }
-
-    /**
-     * Never-asked questions get weight 7 so they surface early; repeatedly
-     * wrong ones get 1 + min(netWrong,6)*4 (up to 25); mastered ones stay at 1.
-     */
-    private java.util.Map<String, Integer> quizWeights() {
-        java.util.Map<String, Integer> m = new java.util.HashMap<>();
-        JSONObject items = wrongBook.optJSONObject("items");
-        for (QuizBank.Q q : bank.allQuestions()) {
-            JSONObject o = items == null ? null : items.optJSONObject(q.id);
-            int right = o == null ? 0 : o.optInt("right", 0);
-            int bad = o == null ? 0 : o.optInt("wrong", 0);
-            int w;
-            if (right + bad == 0) {
-                w = 7;
-            } else if (bad == 0 && right >= 3) {
-                w = 1;
-            } else {
-                w = 1 + Math.min(Math.max(bad - right, 0), 6) * 4;
-            }
-            m.put(q.id, w);
-        }
-        return m;
-    }
-
-    /** "错题复习" badge only when this question is net-wrong. */
-    private boolean isHardQuestion(String id) {
-        JSONObject items = wrongBook.optJSONObject("items");
-        JSONObject o = items == null ? null : items.optJSONObject(id);
-        return o != null && o.optInt("wrong", 0) > o.optInt("right", 0);
-    }
-
     /** Report consumed by the phone page: totals, per-subject accuracy, hardest items. */
     private JSONObject wrongBookJson() throws Exception {
         synchronized (LOCK) {
@@ -1754,7 +1787,8 @@ public class ControlService extends Service {
                     : Math.round((askedTotal - wrongTotal) * 1000.0 / askedTotal) / 10.0);
             out.put("subjects", subs);
             out.put("subjects_enabled", new JSONArray(java.util.Arrays.asList(subjects())));
-            out.put("pick_mode", pickMode);
+            out.put("asked_today_count", askedToday.size());
+            out.put("daily_reset_time", dailyResetTime);
             out.put("items", rows);
             return out;
         }
@@ -2250,10 +2284,6 @@ public class ControlService extends Service {
                         subjectsCsv = sb.toString();
                     }
                 }
-                if (b.has("pick_mode")) {
-                    pickMode = "random".equals(b.optString("pick_mode", ""))
-                            ? "random" : "wrong_first";
-                }
                 if (b.has("reboot_time")
                         && b.optString("reboot_time", "").matches("^\\d{1,2}:\\d{2}$")) {
                     rebootTime = b.optString("reboot_time");
@@ -2399,7 +2429,6 @@ public class ControlService extends Service {
                 q.put("q", current.q);
                 q.put("subject", current.subject);
                 q.put("options", new JSONArray(java.util.Arrays.asList(current.options)));
-                q.put("review", currentReview);
                 o.put("quiz", q);
             } else {
                 o.put("quiz", JSONObject.NULL);
@@ -2454,7 +2483,7 @@ public class ControlService extends Service {
             o.put("daily_unlock_at", dailyUnlockAt);
             o.put("daily_reset_time", dailyResetTime);
             o.put("subjects", new JSONArray(java.util.Arrays.asList(subjects())));
-            o.put("pick_mode", pickMode);
+            o.put("asked_today_count", askedToday.size());
             o.put("reboot_time", rebootTime);
             o.put("reboot_enabled", rebootEnabled);
             o.put("reboot_days", rebootDaysArray());

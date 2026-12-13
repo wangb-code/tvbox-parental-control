@@ -159,16 +159,8 @@ public final class QuizBank {
         return new ArrayList<>(all);
     }
 
-    public synchronized Q pick(String[] subjects) {
-        return pick(subjects, null, null);
-    }
-
-    public synchronized Q pick(String[] subjects, java.util.Map<String, Integer> weights) {
-        return pick(subjects, weights, null);
-    }
-
     private List<Q> buildPool(String[] subjects, java.util.Set<String> disabled,
-                              boolean ignoreRecent) {
+                              java.util.Set<String> askedToday, boolean ignoreRecent) {
         List<Q> pool = new ArrayList<>();
         for (Q q : all) {
             if (!matches(q.subject, subjects)) {
@@ -176,6 +168,9 @@ public final class QuizBank {
             }
             if (disabled != null && disabled.contains(q.id)) {
                 continue;   // parent switched this question off in 题库
+            }
+            if (askedToday != null && askedToday.contains(q.id)) {
+                continue;   // already drawn since the last daily reset
             }
             if (!ignoreRecent && recent.contains(q.id)) {
                 continue;
@@ -186,50 +181,40 @@ public final class QuizBank {
     }
 
     /**
-     * Weighted picker. The caller supplies an absolute weight per question
-     * (never-asked = 7, repeatedly wrong up to 25, mastered = 1), so both
-     * new and hard questions surface early. Disabled ids are skipped; if a
-     * parent disabled every available question we still fall back to the full
-     * pool so the quiz never gets stuck.
+     * Uniform random picker. Questions already drawn since the last daily
+     * reset are skipped, so the same question never comes back on the same
+     * day; the last 12 drawn are additionally avoided to keep consecutive
+     * questions apart. When every enabled question has already been drawn
+     * today the day-list is ignored and the picker falls back to the
+     * "last 12 not repeated" rule, so a quiz is always possible. Disabled
+     * ids are skipped; if a parent disabled everything we still fall back to
+     * the full pool so the quiz never gets stuck.
      */
-    public synchronized Q pick(String[] subjects, java.util.Map<String, Integer> weights,
-                               java.util.Set<String> disabled) {
+    public synchronized Q pick(String[] subjects, java.util.Set<String> disabled,
+                               java.util.Set<String> askedToday) {
         if (all.isEmpty()) {
             return null;
         }
-        List<Q> pool = buildPool(subjects, disabled, false);
+        List<Q> pool = buildPool(subjects, disabled, askedToday, false);
+        if (pool.isEmpty()) {
+            pool = buildPool(subjects, disabled, askedToday, true);
+        }
+        if (pool.isEmpty()) {
+            // Everything enabled was already drawn today: allow repeats again.
+            pool = buildPool(subjects, disabled, null, false);
+        }
         if (pool.isEmpty()) {
             recent.clear();
-            pool = buildPool(subjects, disabled, true);
+            pool = buildPool(subjects, disabled, null, true);
         }
         if (pool.isEmpty()) {
             // Nothing left enabled: keep the TV usable instead of deadlocking.
-            pool = buildPool(subjects, null, true);
+            pool = buildPool(subjects, null, null, true);
         }
         if (pool.isEmpty()) {
             pool.addAll(all);
         }
-        Q chosen;
-        if (weights != null && !weights.isEmpty()) {
-            int[] w = new int[pool.size()];
-            int total = 0;
-            for (int i = 0; i < pool.size(); i++) {
-                Integer c = weights.get(pool.get(i).id);
-                w[i] = c == null ? 1 : Math.max(1, c);
-                total += w[i];
-            }
-            int r = rnd.nextInt(total), acc = 0;
-            chosen = pool.get(pool.size() - 1);
-            for (int i = 0; i < pool.size(); i++) {
-                acc += w[i];
-                if (r < acc) {
-                    chosen = pool.get(i);
-                    break;
-                }
-            }
-        } else {
-            chosen = pool.get(rnd.nextInt(pool.size()));
-        }
+        Q chosen = pool.get(rnd.nextInt(pool.size()));
         recent.addLast(chosen.id);
         while (recent.size() > 12) {
             recent.removeFirst();

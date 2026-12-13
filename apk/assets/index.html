@@ -250,9 +250,13 @@ input[type=number],input[type=text],input[type=password],input[type=time],select
 <script src="/common.js"></script>
 <script>
 var S={};
-// LAN-only, passwordless control: no token/authentication layer.
+// Remote access token: from ?token=... in the URL (the app always adds it),
+// persisted to localStorage so page reloads keep working. Empty = LAN mode.
+// Access token feature removed by request: requests are always passwordless.
+var TOKEN = '';
+function withTok(p){ return p; }
 function toast(m){var t=document.getElementById('toast');t.textContent=m;t.className='show';setTimeout(function(){t.className=''},1900)}
-function post(p,d){return fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})}).then(function(r){return r.json()})}
+function post(p,d){return fetch(withTok(p),{method:'POST',headers:{'Content-Type':'application/json','X-Token':TOKEN},body:JSON.stringify(d||{})}).then(function(r){return r.json()})}
 function mm(s){return Math.max(0,Math.round(s/60))}
 // Both cards render from the SAME /api/status response (one refresh call).
 // This single function produces the play/timer wording so they can't disagree.
@@ -425,7 +429,7 @@ function render(s){
     var qc=document.getElementById('quizCard');
     if(s.locked&&s.quiz){
       qc.className='card quiz show';
-      document.getElementById('quizSub').textContent=s.quiz.subject+(s.quiz.review?' · 错题复习':'')+' · 第 '+((s.quiz_correct||0)+1)+'/'+(s.quiz_required||2)+' 题';
+      document.getElementById('quizSub').textContent=s.quiz.subject+' · 第 '+((s.quiz_correct||0)+1)+'/'+(s.quiz_required||2)+' 题';
       document.getElementById('qtext').textContent=s.quiz.q;
       var box=document.getElementById('opts');box.innerHTML='';
       '1234'.split('').forEach(function(L,i){

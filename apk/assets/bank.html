@@ -36,11 +36,6 @@ h1{font-size:19px;font-weight:600;margin:0}
 .types label{display:flex;align-items:center;justify-content:center;gap:6px;font-size:14px;font-weight:600;padding:12px 2px;border:1px solid var(--line);border-radius:10px;background:#fbfcfe;cursor:pointer;touch-action:manipulation}
 .types label.on{background:var(--green-l);border-color:#bfe4cf;color:var(--green)}
 .types input{width:17px;height:17px;accent-color:var(--green);margin:0}
-.rulebox{background:var(--blue-l);border-radius:10px;padding:11px 12px;font-size:12.5px;line-height:1.7;color:#24436e;margin-top:10px}
-.rulebox b{color:var(--blue)}
-.seg2{display:grid;grid-template-columns:1fr 1fr;gap:0;background:#eef2f8;border:1px solid var(--line);border-radius:10px;padding:4px}
-.seg2 button{font:inherit;font-size:13px;padding:10px 4px;border:0;background:transparent;color:var(--muted);border-radius:7px;cursor:pointer;touch-action:manipulation}
-.seg2 button.on{background:#fff;color:var(--blue);font-weight:600;box-shadow:0 1px 3px rgba(20,40,80,.10)}
 .chips{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:9px}
 .chips button{font:inherit;font-size:13px;padding:7px 12px;border-radius:20px;border:1px solid var(--line);background:#fff;color:var(--muted);cursor:pointer;touch-action:manipulation}
 .chips button.on{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
@@ -139,15 +134,6 @@ button.act.off-all{background:var(--red);color:#fff;border-color:var(--red)}
     <label data-k="visual"><input type="checkbox" data-k="visual">图形</label>
   </div>
   <div class="tiny">勾选参与抽题的类型。「语文」即拼音识字题。</div>
-</div>
-
-<div class="card">
-  <h2>抽题规则 <span class="pill" id="rulePill">--</span></h2>
-  <div class="seg2" id="modes">
-    <button data-mode="wrong_first" class="on">错题优先（默认）</button>
-    <button data-mode="random">完全随机</button>
-  </div>
-  <div class="rulebox" id="ruleText">读取中…</div>
 </div>
 
 <div class="card">
@@ -260,7 +246,7 @@ function updateCounts(){
   var bar=document.getElementById('ebar');
   bar.style.width=(total?Math.round(on*100/total):0)+'%';
   bar.className=on*2<total?'low':'';
-  document.getElementById('enableText').textContent='已启用 '+on+' / '+total+' 道 · 停用 '+(BANK.disabled||0)+' 道 · 从没做过 '+(BANK.never_asked||0)+' 道';
+  document.getElementById('enableText').textContent='已启用 '+on+' / '+total+' 道 · 停用 '+(BANK.disabled||0)+' 道 · 从没做过 '+(BANK.never_asked||0)+' 道 · 今日已抽 '+(BANK.asked_today_count||0)+' 道';
   document.getElementById('warnAll').style.display=(total>0&&on===0)?'block':'none';
   var pp=document.getElementById('poolPill');
   pp.textContent=on===0?'无可抽题':(on<8?'题量偏少':'抽题正常');
@@ -297,30 +283,9 @@ function saveTypes(){
     toast('出题类型已保存');
   }).catch(function(){load(true);toast('保存失败，已恢复')});
 }
-function renderRule(){
-  var mode=BANK.pick_mode||'wrong_first';
-  var rp=document.getElementById('rulePill');
-  rp.textContent=mode==='random'?'完全随机':'错题优先';
-  rp.className='pill'+(mode==='random'?' gray':'');
-  [].forEach.call(document.querySelectorAll('#modes button'),function(b){
-    b.className=(b.getAttribute('data-mode')===mode?'on':'');
-  });
-  var t = mode==='random'
-    ? '<b>完全随机</b>：所有启用的题等概率出现。'
-    : '<b>错题优先</b>：没做过的题和常错的题先出现。';
-  document.getElementById('ruleText').innerHTML=t;
-}
-function setMode(mode){
-  BANK.pick_mode=mode;renderRule();
-  postSettings({pick_mode:mode}).then(function(d){
-    if(!d.ok)throw new Error('failed');
-    toast(mode==='random'?'已改为完全随机':'已改为错题优先');
-  }).catch(function(){load(true);toast('保存失败，已恢复')});
-}
 function render(){
   updateCounts();
   renderTypes();
-  renderRule();
   var items=BANK.items||[];
   document.getElementById('wrongCnt').textContent=items.filter(function(x){return x.wrong>0}).length;
   // 科目标签
@@ -420,10 +385,6 @@ document.getElementById('btnClear').onclick=function(){
 };
 document.getElementById('types').addEventListener('change',function(e){
   if(e.target&&e.target.type==='checkbox')saveTypes();
-});
-document.getElementById('modes').addEventListener('click',function(e){
-  var b=e.target.closest?e.target.closest('button[data-mode]'):null;
-  if(b)setMode(b.getAttribute('data-mode'));
 });
 // 事件委托：checkbox 在 render 里被反复重建，委托到列表容器才不会失效。
 document.getElementById('list').addEventListener('change',function(e){
