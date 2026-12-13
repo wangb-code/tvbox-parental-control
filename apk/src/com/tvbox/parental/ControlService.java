@@ -48,7 +48,7 @@ public class ControlService extends Service {
 
     public static final int PORT = 8765;
     /** Bump this on every released build; exposed via /api/status for verification. */
-    public static final String APP_VERSION = "7.17";
+    public static final String APP_VERSION = "7.18";
     public static volatile ControlService INSTANCE;
 
     private static final String PREFS = "tvctl";
@@ -304,12 +304,36 @@ public class ControlService extends Service {
     }
 
     private String localIp() {
-        // The phone uses the box IP; this string is only a hint in the notification.
-        try {
-            return InetAddress.getByName("192.168.31.118").getHostAddress();
-        } catch (Exception e) {
-            return "电视盒IP";
+        // Only a hint in the notification bar. Prefer the address already
+        // probed for the status page; otherwise probe now. Nothing is
+        // hard-coded, so the APK carries no home-network details and works
+        // on any subnet without rebuilding.
+        String known = netIp;
+        if (known != null && !known.isEmpty()) {
+            return known;
         }
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> nis =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                java.net.NetworkInterface ni = nis.nextElement();
+                if (ni.isLoopback() || !ni.isUp()) {
+                    continue;
+                }
+                java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress a = addrs.nextElement();
+                    if (a.isLoopbackAddress() || !(a instanceof java.net.Inet4Address)) {
+                        continue;
+                    }
+                    String s = a.getHostAddress();
+                    if (s != null && !s.isEmpty()) {
+                        return s;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        return "电视盒IP";
     }
 
     /** ISO weekday of today: 1=Monday ... 7=Sunday. */

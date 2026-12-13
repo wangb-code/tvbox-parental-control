@@ -4,6 +4,8 @@
 
 面向家中孩子看电视的场景：到点出题、答对才能继续，防止沉迷，同时保留遥控器等常用操作。
 
+**安装包与安装步骤见 [Releases](https://github.com/wangb-code/tvbox-parental-control/releases)，完整说明见 [docs/使用手册.md](docs/使用手册.md)。**
+
 ---
 
 ## 功能
